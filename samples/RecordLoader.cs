@@ -7,6 +7,13 @@ namespace Samples
         public string Name;
     }
 
+    // Value type: array elements are default-initialised, never null.
+    public struct ValueRecord
+    {
+        public long Id;
+        public string Name;
+    }
+
     public interface IDataSource
     {
         T GetValue<T>(int row, string name);
@@ -51,6 +58,18 @@ namespace Samples
             for (int i = 0; i < rowCount; i++)
             {
                 keys[i] = i;
+            }
+        }
+
+        // OK: ValueRecord is a struct (declared above), so its elements are never
+        // null. The scanner resolves the type kind and must NOT report this.
+        public void LoadStruct(IDataSource source, int rowCount)
+        {
+            var values = new ValueRecord[rowCount];
+            for (int i = 0; i < rowCount; i++)
+            {
+                values[i].Id = source.GetValue<long>(i, "id");
+                values[i].Name = source.GetValue<string>(i, "name");
             }
         }
     }

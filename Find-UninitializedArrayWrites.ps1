@@ -15,9 +15,18 @@
             m_items[i].Id = source.GetValue<long>(i, "id");   // NullReferenceException
         }
 
-    'new T[n]' only allocates the array itself. For reference types every element
-    stays null until an instance is assigned to it. Any member access on an element
-    before that assignment throws a NullReferenceException.
+    'new T[n]' only allocates the array itself. For a reference type (class, record,
+    interface) every element stays null until an instance is assigned to it, so any
+    member access on an element before that assignment throws. For a value type
+    (struct, enum, primitive) every element is default-initialised, so the same code
+    is perfectly safe.
+
+    To tell the two apart, the scanner first indexes every type declaration found in
+    the scanned files (class / record / interface = reference, struct / enum = value).
+    Array element types resolved to a value type are skipped as definitely-safe;
+    reference types are reported as real candidates. Types that are not declared in
+    the scanned files (external / framework types) fall back to the heuristic and are
+    reported with a "type kind unknown" note so you can verify them by hand.
 
     The scanner walks every *.cs file below -RootPath, finds reference-type array
     initialisations ('name = new Type[size];') and reports member writes on elements
@@ -58,8 +67,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Arrays of these types cannot produce the null-element pattern (value types,
-# or types without settable members on the element itself).
+# Built-in value types and reference types without settable element members.
+# Arrays of these can never produce the null-element member-write bug.
 $script:SafeElementTypes = @(
     'int', 'long', 'short', 'byte', 'sbyte', 'uint', 'ulong', 'ushort',
     'float', 'double', 'decimal', 'bool', 'char', 'string', 'object',
@@ -72,6 +81,9 @@ $script:ExcludedDirPattern = '\\(bin|obj|\.git|\.vs|packages|node_modules|TestRe
 
 # name = new Type[size];
 $script:ArrayInitRegex = [regex]'(?<![\w.])(?<name>[A-Za-z_]\w*)\s*=\s*new\s+(?<type>[A-Za-z_][\w.]*)\s*\[(?<size>[^\]]+)\]\s*;'
+
+# Type declarations:  [modifiers] (class|struct|record|record struct|interface|enum) Name
+$script:TypeDeclRegex = [regex]'(?<![.\w])(?:(?:public|private|protected|internal|static|sealed|abstract|partial|readonly|ref|unsafe|file|new)\s+)*(?<kind>record\s+struct|record\s+class|record|class|struct|interface|enum)\s+(?<name>[A-Za-z_]\w*)'
 
 function Remove-CodeNoise {
     <# Strips string literals and comments so they cannot produce false matches. #>
@@ -107,6 +119,37 @@ function Remove-CodeNoise {
     return $Line
 }
 
+function ConvertTo-StrippedLines {
+    <# Reads a file and returns its lines with strings and comments removed. #>
+    param([string]$FilePath)
+    $raw = @(Get-Content -LiteralPath $FilePath)
+    $inBlock = $false
+    $lines = @(foreach ($l in $raw) { Remove-CodeNoise -Line $l -InBlockComment ([ref]$inBlock) })
+    return [PSCustomObject]@{ Raw = $raw; Lines = $lines }
+}
+
+function Get-TypeCategory {
+    <# 'value' for struct/enum/record struct, 'reference' for class/record/interface. #>
+    param([string]$Kind)
+    if ($Kind -match 'struct' -or $Kind -eq 'enum') { return 'value' }
+    return 'reference'
+}
+
+function Add-TypeDeclarations {
+    <# Adds every type declaration on the given lines to the shared registry. #>
+    param(
+        [string[]]$Lines,
+        [hashtable]$Registry
+    )
+    foreach ($line in $Lines) {
+        foreach ($m in $script:TypeDeclRegex.Matches($line)) {
+            $name = $m.Groups['name'].Value
+            $kind = ($m.Groups['kind'].Value -replace '\s+', ' ').Trim()
+            if (-not $Registry.ContainsKey($name)) { $Registry[$name] = $kind }
+        }
+    }
+}
+
 function Get-BraceDelta {
     param([string]$Text)
     return [regex]::Matches($Text, '\{').Count - [regex]::Matches($Text, '\}').Count
@@ -123,6 +166,7 @@ function Trace-ArrayUsage {
         [int]$InitLineIndex,
         [System.Text.RegularExpressions.Match]$Init,
         [string]$FilePath,
+        [string]$ElementKind,
         [switch]$ReportReads
     )
 
@@ -162,6 +206,7 @@ function Trace-ArrayUsage {
                     File        = $FilePath
                     ArrayName   = $Init.Groups['name'].Value
                     ElementType = $Init.Groups['type'].Value
+                    ElementKind = $ElementKind
                     InitLine    = $InitLineIndex + 1
                     InitCode    = $Raw[$InitLineIndex].Trim()
                     IssueKind   = $kind
@@ -181,21 +226,33 @@ function Trace-ArrayUsage {
 function Find-ArrayNullWrites {
     param(
         [string]$FilePath,
+        [string[]]$Raw,
+        [string[]]$Lines,
+        [hashtable]$TypeKinds,
         [switch]$ReportReads
     )
 
-    $raw = @(Get-Content -LiteralPath $FilePath)
-    if ($raw.Count -eq 0) { return @() }
-
-    $inBlock = $false
-    $lines = @(foreach ($l in $raw) { Remove-CodeNoise -Line $l -InBlockComment ([ref]$inBlock) })
-
     $findings = @()
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        foreach ($init in $script:ArrayInitRegex.Matches($lines[$i])) {
-            if ($script:SafeElementTypes -contains $init.Groups['type'].Value) { continue }
-            $findings += @(Trace-ArrayUsage -Lines $lines -Raw $raw -InitLineIndex $i `
-                -Init $init -FilePath $FilePath -ReportReads:$ReportReads)
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        foreach ($init in $script:ArrayInitRegex.Matches($Lines[$i])) {
+            $typeName = $init.Groups['type'].Value
+            $simple = ($typeName -split '\.')[-1]
+
+            # Built-in safe types are never a bug.
+            if ($script:SafeElementTypes -contains $typeName -or
+                $script:SafeElementTypes -contains $simple) { continue }
+
+            # Resolve the declared kind from the solution-wide registry.
+            $kindKeyword = $null
+            if ($TypeKinds.ContainsKey($simple)) { $kindKeyword = $TypeKinds[$simple] }
+
+            # A type we proved to be a value type (struct / enum) can never be null.
+            if ($kindKeyword -and (Get-TypeCategory $kindKeyword) -eq 'value') { continue }
+
+            $elementKind = if ($kindKeyword) { $kindKeyword } else { 'unknown' }
+
+            $findings += @(Trace-ArrayUsage -Lines $Lines -Raw $Raw -InitLineIndex $i `
+                -Init $init -FilePath $FilePath -ElementKind $elementKind -ReportReads:$ReportReads)
         }
     }
     return $findings
@@ -211,32 +268,67 @@ Write-Host "Scanning *.cs below: $resolvedRoot" -ForegroundColor Gray
 $files = @(Get-ChildItem -LiteralPath $resolvedRoot -Recurse -Filter *.cs -File |
     Where-Object { $_.FullName -notmatch $script:ExcludedDirPattern })
 
+# Pass 1: index every type declaration so we know class vs. struct solution-wide.
+$typeKinds = @{}
+$fileIndex = 0
+foreach ($file in $files) {
+    $fileIndex++
+    $percent = [int](100 * $fileIndex / [Math]::Max(1, $files.Count))
+    Write-Progress -Activity 'Indexing type declarations' -Status $file.FullName -PercentComplete $percent
+    $stripped = ConvertTo-StrippedLines -FilePath $file.FullName
+    Add-TypeDeclarations -Lines $stripped.Lines -Registry $typeKinds
+}
+Write-Progress -Activity 'Indexing type declarations' -Completed
+
+# Pass 2: find the uninitialised element writes.
 $allFindings = @()
 $fileIndex = 0
 foreach ($file in $files) {
     $fileIndex++
     $percent = [int](100 * $fileIndex / [Math]::Max(1, $files.Count))
     Write-Progress -Activity 'Scanning C# files' -Status $file.FullName -PercentComplete $percent
-    $allFindings += @(Find-ArrayNullWrites -FilePath $file.FullName -ReportReads:$IncludeReads)
+    $stripped = ConvertTo-StrippedLines -FilePath $file.FullName
+    $allFindings += @(Find-ArrayNullWrites -FilePath $file.FullName -Raw $stripped.Raw `
+        -Lines $stripped.Lines -TypeKinds $typeKinds -ReportReads:$IncludeReads)
 }
 Write-Progress -Activity 'Scanning C# files' -Completed
+
+function Format-ElementKind {
+    param([string]$Kind)
+    switch -Wildcard ($Kind) {
+        'unknown'   { 'reference type assumed - kind unknown, verify manually' }
+        'interface' { 'interface (reference type)' }
+        'record*'   { 'record (reference type)' }
+        'class'     { 'class (reference type)' }
+        default     { $Kind }
+    }
+}
 
 foreach ($group in ($allFindings | Group-Object File)) {
     Write-Host ''
     Write-Host $group.Name -ForegroundColor Cyan
     foreach ($f in $group.Group) {
-        Write-Host ("  [{0}] line {1}: {2}" -f $f.IssueKind, $f.IssueLine, $f.IssueCode) -ForegroundColor Yellow
-        Write-Host ("    array '{0}' ({1}[]) initialised in line {2}: {3}" -f `
-            $f.ArrayName, $f.ElementType, $f.InitLine, $f.InitCode) -ForegroundColor DarkGray
-        Write-Host ("    -> element may still be null here, missing '{0}[i] = new {1}();'" -f `
-            $f.ArrayName, $f.ElementType) -ForegroundColor DarkGray
+        $kindColor = if ($f.ElementKind -eq 'unknown') { 'DarkYellow' } else { 'Yellow' }
+        Write-Host ("  [{0}] line {1}: {2}" -f $f.IssueKind, $f.IssueLine, $f.IssueCode) -ForegroundColor $kindColor
+        Write-Host ("    array '{0}' ({1}[], {2}) initialised in line {3}: {4}" -f `
+            $f.ArrayName, $f.ElementType, (Format-ElementKind $f.ElementKind), $f.InitLine, $f.InitCode) -ForegroundColor DarkGray
+        if ($f.ElementKind -eq 'interface') {
+            Write-Host ("    -> element may still be null here, missing '{0}[i] = ...;' (assign a concrete instance)" -f `
+                $f.ArrayName) -ForegroundColor DarkGray
+        }
+        else {
+            Write-Host ("    -> element may still be null here, missing '{0}[i] = new {1}();'" -f `
+                $f.ArrayName, $f.ElementType) -ForegroundColor DarkGray
+        }
     }
 }
 
 Write-Host ''
 if ($allFindings.Count -gt 0) {
-    Write-Host ("{0} potential NullReferenceException site(s) found in {1} file(s) ({2} file(s) scanned)." -f `
-        $allFindings.Count, @($allFindings | Group-Object File).Count, $files.Count) -ForegroundColor Red
+    $confirmed = @($allFindings | Where-Object { $_.ElementKind -ne 'unknown' }).Count
+    $unknown = $allFindings.Count - $confirmed
+    Write-Host ("{0} potential NullReferenceException site(s) in {1} file(s) - {2} confirmed reference type(s), {3} unknown type(s) ({4} file(s) scanned)." -f `
+        $allFindings.Count, @($allFindings | Group-Object File).Count, $confirmed, $unknown, $files.Count) -ForegroundColor Red
 }
 else {
     Write-Host ("No uninitialised array writes found ({0} file(s) scanned)." -f $files.Count) -ForegroundColor Green

@@ -1,0 +1,11 @@
+# Local photos / screenshots (not part of the tool)
+*.jpg
+*.jpeg
+*.png
+
+# Generated scan reports
+*.csv
+
+# OS noise
+Thumbs.db
+Desktop.ini
